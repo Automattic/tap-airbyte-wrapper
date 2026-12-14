@@ -158,6 +158,43 @@ class AirbyteMessage(str, Enum):
     CONTROL = "CONTROL"
 
 
+# Message types whose body is safe to repeat in an error. Anything else is named by
+# type only: a CONTROL message carries the connector's whole config, secrets included.
+LOGGABLE_MESSAGE_TYPES = (AirbyteMessage.LOG, AirbyteMessage.TRACE)
+
+
+def describe_message(message: t.Any) -> str:
+    """Name an Airbyte message without repeating its body, which can carry secrets."""
+    if not isinstance(message, dict):
+        return f"a JSON {type(message).__name__}"
+    if message.get("type") == AirbyteMessage.CONTROL:
+        control = message.get("control")
+        control_type = control.get("type") if isinstance(control, dict) else None
+        return f"CONTROL/{control_type}"
+    return str(message.get("type"))
+
+
+def redact_output(output: t.Union[bytes, str]) -> str:
+    """Make connector stdout safe to put in an error: keep log and trace lines, and
+    replace every other line with a description of what it was."""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    redacted = []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        try:
+            message = orjson.loads(line)
+        except orjson.JSONDecodeError:
+            redacted.append(f"<unparseable line of {len(line)} characters>")
+            continue
+        if isinstance(message, dict) and message.get("type") in LOGGABLE_MESSAGE_TYPES:
+            redacted.append(line)
+        else:
+            redacted.append(f"<{describe_message(message)} message>")
+    return "\n".join(redacted)
+
+
 # These translate between Singer's replication method and Airbyte's sync mode
 REPLICATION_METHOD_MAP = {
     "FULL_TABLE": "FULL_REFRESH",
@@ -531,19 +568,19 @@ class TapAirbyte(Tap):
                     message = orjson.loads(line)
                 except orjson.JSONDecodeError:
                     if line:
-                        self.logger.warning("Could not parse message: %s", line)
+                        self._log_unparseable_message(line)
                     continue
                 if message["type"] in (AirbyteMessage.LOG, AirbyteMessage.TRACE):
                     self._process_log_message(message)
                 elif message["type"] == AirbyteMessage.SPEC:
                     return message["spec"]
                 else:
-                    self.logger.warning("Unhandled message: %s", message)
+                    self._log_unhandled_message(message)
             if proc.returncode != 0:
                 raise AirbyteException(f"Could not run spec for {self.image}:{self.tag}: {proc.stderr}")
             raise AirbyteException(
                 "Could not output spec, no spec message received.\n"
-                f"Stdout: {proc.stdout.decode('utf-8')}\n"
+                f"Stdout: {redact_output(proc.stdout)}\n"
                 f"Stderr: {proc.stderr.decode('utf-8')}"
         )
 
@@ -585,7 +622,7 @@ class TapAirbyte(Tap):
                 message = orjson.loads(line)
             except orjson.JSONDecodeError:
                 if line:
-                    self.logger.warning("Could not parse message: %s", line)
+                    self._log_unparseable_message(line)
                 continue
             if message["type"] in (AirbyteMessage.LOG, AirbyteMessage.TRACE):
                 self._process_log_message(message)
@@ -602,7 +639,7 @@ class TapAirbyte(Tap):
                     )
                     return False
             else:
-                self.logger.warning("Unhandled message: %s", message)
+                self._log_unhandled_message(message)
         if proc.returncode != 0:
             raise AirbyteException(
                 f"Connection check failed with return code {proc.returncode}:"
@@ -610,7 +647,7 @@ class TapAirbyte(Tap):
             )
         raise AirbyteException(
             "Could not verify connection, no connection status message received.\n"
-            f"Stdout: {proc.stdout.decode('utf-8')}\n"
+            f"Stdout: {redact_output(proc.stdout)}\n"
             f"Stderr: {proc.stderr.decode('utf-8')}"
         )
 
@@ -665,6 +702,35 @@ class TapAirbyte(Tap):
                         f"Airbyte process failed with return code {returncode}:"
                         f" {proc.stderr.read() if proc.stderr else ''}"
                     )
+
+    def _log_unparseable_message(self, line: t.Union[bytes, str]) -> None:
+        """Report output that is not JSON without repeating it: a truncated or
+        malformed message can carry the same secrets as a whole one."""
+        self.logger.warning(
+            "Could not parse a message of %d characters; its content is not logged.",
+            len(line),
+        )
+
+    def _log_unhandled_message(self, message: t.Any) -> None:
+        """Report a message the tap does not act on, by type only."""
+        if (
+            isinstance(message, dict)
+            and message.get("type") == AirbyteMessage.CONTROL
+        ):
+            control = message.get("control")
+            if isinstance(control, dict) and control.get("type") == "CONNECTOR_CONFIG":
+                self.logger.warning(
+                    "The connector sent an updated config (CONTROL/CONNECTOR_CONFIG)."
+                    " The tap does not save it, so anything the connector changed,"
+                    " such as a rotated token, is lost when this run ends."
+                )
+            else:
+                self.logger.debug("Ignoring a %s message.", describe_message(message))
+            return
+        self.logger.warning(
+            "Unhandled %s message; its content is not logged.",
+            describe_message(message),
+        )
 
     def _process_log_message(self, airbyte_message: t.Dict[str, t.Any]) -> None:
         """Process log messages from Airbyte."""
@@ -752,7 +818,7 @@ class TapAirbyte(Tap):
             )
         raise AirbyteException(
             "Could not discover catalog, no catalog message received. \n"
-            f"Stdout: {proc.stdout.decode('utf-8')}\n"
+            f"Stdout: {redact_output(proc.stdout)}\n"
             f"Stderr: {proc.stderr.decode('utf-8')}"
         )
 
@@ -825,7 +891,7 @@ class TapAirbyte(Tap):
                     airbyte_message = orjson.loads(message)
                 except orjson.JSONDecodeError:
                     if message:
-                        self.logger.warning("Could not parse message: %s", message)
+                        self._log_unparseable_message(message)
                     continue
                 if airbyte_message["type"] == AirbyteMessage.RECORD:
                     stream_buffer: Queue = self.buffers.setdefault(
@@ -904,10 +970,8 @@ class TapAirbyte(Tap):
 
                     with STDOUT_LOCK:
                         singer.write_message(singer.StateMessage(self.airbyte_state))
-                elif airbyte_message["type"] == AirbyteMessage.CONTROL:
-                    pass
                 else:
-                    self.logger.warning("Unhandled message: %s", airbyte_message)
+                    self._log_unhandled_message(airbyte_message)
         # Daemon threads will be terminated when the main thread exits,
         # so we do not need to wait on them to join after SIGPIPE
         if TapAirbyte.pipe_status is not PIPE_CLOSED:
